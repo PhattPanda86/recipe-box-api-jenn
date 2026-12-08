@@ -14,10 +14,6 @@ DATABASE = "recipes.db"
 
 app = Flask(__name__)
 
-def hash_password(password: str) -> str:
-    # Use pbkdf2:sha256 explicitly so we don't rely on scrypt support
-    return generate_password_hash(password, method="pbkdf2:sha256")
-
 
 def hash_password(password: str) -> str:
     # Use pbkdf2:sha256 explicitly so we don't rely on scrypt support
@@ -35,12 +31,16 @@ def get_db():
         g.db.execute("PRAGMA foreign_keys = ON")
     return g.db
 
+
 @app.teardown_appcontext
 def close_db(exception):
     db = g.pop("db", None)
     if db is not None:
         db.close()
 
+@app.get("/")
+def hello():
+    return jsonify({"message": "Recipe Box API", "recipes": "/recipes"})
 
 def recipe_to_dict(row):
     return {
@@ -52,93 +52,10 @@ def recipe_to_dict(row):
     }
 
 
-@app.get("/")
-def hello():
-    return jsonify({"message": "Recipe Box API", "recipes": "/recipes"})
-
-
 @app.get("/recipes")
 def list_recipes():
     rows = get_db().execute("SELECT * FROM recipes ORDER BY id").fetchall()
     return jsonify([recipe_to_dict(r) for r in rows])
-
-
-@app.get("/recipes/<int:recipe_id>")
-def get_recipe(recipe_id):
-    row = get_db().execute(
-        "SELECT * FROM recipes WHERE id = ?", (recipe_id,)
-    ).fetchone()
-    if row is None:
-        return jsonify({"error": "recipe not found"}), 404
-    return jsonify(recipe_to_dict(row))
-
-
-@app.post("/recipes")
-def create_recipe():
-    data = request.get_json(silent=True)
-    if not data or not data.get("title") or not data.get("ingredients"):
-        return jsonify({"error": "title and ingredients are required"}), 400
-    db = get_db()
-    try:
-        cur = db.execute(
-            "INSERT INTO recipes (title, ingredients, instructions, is_public)"
-            " VALUES (?, ?, ?, ?)",
-            (
-                data["title"],
-                data["ingredients"],
-                data.get("instructions", ""),
-                1 if data.get("is_public", True) else 0,
-            ),
-        )
-        db.commit()
-    except sqlite3.IntegrityError:
-        return jsonify({"error": "a recipe with that title already exists"}), 409
-    row = db.execute(
-        "SELECT * FROM recipes WHERE id = ?", (cur.lastrowid,)
-    ).fetchone()
-    return jsonify(recipe_to_dict(row)), 201
-
-
-@app.patch("/recipes/<int:recipe_id>")
-def update_recipe(recipe_id):
-    data = request.get_json(silent=True)
-    if not data:
-        return jsonify({"error": "a JSON body is required"}), 400
-    fields, values = [], []
-    for column in ("title", "ingredients", "instructions"):
-        if column in data:
-            fields.append(f"{column} = ?")
-            values.append(data[column])
-    if "is_public" in data:
-        fields.append("is_public = ?")
-        values.append(1 if data["is_public"] else 0)
-    if not fields:
-        return jsonify({"error": "nothing to update"}), 400
-    values.append(recipe_id)
-    db = get_db()
-    try:
-        cur = db.execute(
-            f"UPDATE recipes SET {', '.join(fields)} WHERE id = ?", values
-        )
-        db.commit()
-    except sqlite3.IntegrityError:
-        return jsonify({"error": "a recipe with that title already exists"}), 409
-    if cur.rowcount == 0:
-        return jsonify({"error": "recipe not found"}), 404
-    row = db.execute(
-        "SELECT * FROM recipes WHERE id = ?", (recipe_id,)
-    ).fetchone()
-    return jsonify(recipe_to_dict(row))
-
-
-@app.delete("/recipes/<int:recipe_id>")
-def delete_recipe(recipe_id):
-    db = get_db()
-    cur = db.execute("DELETE FROM recipes WHERE id = ?", (recipe_id,))
-    db.commit()
-    if cur.rowcount == 0:
-        return jsonify({"error": "recipe not found"}), 404
-    return "", 204
 
 @app.post("/register")
 def register():
@@ -152,12 +69,13 @@ def register():
     if not email or not username or not password:
         return jsonify({"error": "email, username, and password are required"}), 400
 
-    # 2) Hash + insert into DB
-    db = get_db()
+    # 2) Hash the password
     password_hash = hash_password(password)
 
+    # 3) Insert into users table
+    db = get_db()
     try:
-        cursor = db.execute(
+        cur = db.execute(
             "INSERT INTO users (email, username, password_hash) VALUES (?, ?, ?)",
             (email, username, password_hash),
         )
@@ -165,18 +83,48 @@ def register():
     except sqlite3.IntegrityError:
         return jsonify({"error": "email or username already exists"}), 409
 
-    # 3) Success response (no password, no hash)
-    new_id = cursor.lastrowid
+    # 4) Return created user (safe fields only)
+    row = db.execute(
+        "SELECT id, email, username FROM users WHERE id = ?",
+        (cur.lastrowid,),
+    ).fetchone()
+
     return (
         jsonify(
             {
-                "id": new_id,
-                "email": email,
-                "username": username,
+                "id": row["id"],
+                "email": row["email"],
+                "username": row["username"],
             }
         ),
         201,
     )
 
-if __name__ == "__main__":
-    app.run(debug=True)
+@app.post("/login")
+def login():
+    data = request.get_json(silent=True) or {}
+
+    username = (data.get("username") or "").strip()
+    password = data.get("password") or ""
+
+    # Require both fields
+    if not username or not password:
+        return jsonify({"error": "username and password are required"}), 400
+
+    db = get_db()
+    row = db.execute(
+        "SELECT id, username, password_hash FROM users WHERE username = ?",
+        (username,),
+    ).fetchone()
+
+    # If user not found OR password is wrong -> same generic error
+    if row is None or not verify_password(row["password_hash"], password):
+        return jsonify({"error": "Invalid username or password"}), 401
+
+    # Success: return safe identity only
+    return jsonify(
+        {
+            "id": row["id"],
+            "username": row["username"],
+        }
+    ), 200
